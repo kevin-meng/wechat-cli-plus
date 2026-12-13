@@ -119,7 +119,7 @@ def decompress_content(content, ct):
 # 而普通文本用的是 `wxid_xxx:\n正文`。只在冒号后面紧跟 XML 时才剥前缀，
 # 避免把「张三: 你好」这类正常文本误当成发送者前缀。
 _GROUP_XML_PREFIX_RE = re.compile(r'^([^\s:]{2,80}):\s*(<\?xml|<msg|<sysmsg|<appmsg).*$', re.S)
-_HTML_TAG_RE = re.compile(r'<[^>]{0,300}>')
+_HTML_TAG_RE = re.compile(r'<[^>]{0,4000}>')
 _XML_ENTITY_MAP = {'&lt;': '<', '&gt;': '>', '&amp;': '&', '&quot;': '"', '&apos;': "'"}
 
 
@@ -194,8 +194,10 @@ def _fmt_size(num_bytes):
         return ''
     if size >= 1024 * 1024:
         return f'{size / (1024 * 1024):.1f}MB'
-    if size >= 1024:
+    if size >= 10 * 1024:
         return f'{size / 1024:.0f}KB'
+    if size >= 1024:
+        return f'{size / 1024:.1f}KB'
     return f'{size}B'
 
 
@@ -295,6 +297,27 @@ def _format_voip_message_text(content):
         duration = raw_text.split(':', 1)[1].strip()
         return f"[通话] 通话时长 {duration}" if duration else "[通话]"
     return f"[通话] {status_map.get(raw_text, raw_text)}"
+
+
+def _format_voice_message_text(content):
+    """语音消息（type 34）是 `<voicemsg voicelength="899" .../>`，同样不能吐 XML。"""
+    if not content or '<voicemsg' not in content:
+        return None
+    root = _parse_xml_root(content)
+    if root is None:
+        return "[语音]"
+    node = root if root.tag == 'voicemsg' else root.find('.//voicemsg')
+    if node is None:
+        return "[语音]"
+    ms = _parse_int(node.get('voicelength'), 0)
+    if ms > 0:
+        seconds = ms / 1000
+        duration = _fmt_duration(seconds) if seconds >= 60 else f"{max(1, round(seconds))}s"
+    else:
+        duration = ''
+    size = _fmt_size(node.get('length'))
+    parts = [p for p in (duration, size) if p]
+    return f"[语音] {' · '.join(parts)}" if parts else "[语音]"
 
 
 def _format_video_message_text(content):
@@ -424,13 +447,23 @@ def _format_system_message_text(content, names=None, display_name_fn=None):
     return f"[系统] {text}" if text else "[系统]"
 
 
+_QUOTE_GROUP_PREFIX_RE = re.compile(r'^[^\s:<>]{2,80}:\s*(?=<)')
+_XML_SNIFF_RE = re.compile(r'^<\?xml|<msg\b|<img\b|<appmsg\b|<sysmsg\b|<videomsg\b')
+
+
 def _summarize_quoted_content(ref_content, ref_type, names=None, display_name_fn=None):
     """引用消息里被引用的原文：非文本类型要折叠成标签，不能整段 XML 贴进去。"""
     ref_type = _parse_int(ref_type, 0)
-    raw = ref_content or ''
+    raw = (ref_content or '').strip()
     if not raw:
         return ''
-    if ref_type == 1 or not raw.lstrip().startswith('<'):
+
+    # 群聊里的被引用内容可能带 `username: ` 前缀（如 `igenfang: <img aeskey=...>`）
+    prefix = _QUOTE_GROUP_PREFIX_RE.match(raw)
+    if prefix:
+        raw = raw[prefix.end():].lstrip()
+
+    if not _XML_SNIFF_RE.match(raw):
         return _collapse_text(raw)
 
     if ref_type == 3:
@@ -592,11 +625,15 @@ def _format_message_text(local_id, local_type, content, is_group, chat_username,
         ) or "[链接/文件]"
     elif base_type == 43:
         text = _format_video_message_text(text) or "[视频]"
+    elif base_type == 34:
+        text = _format_voice_message_text(text) or "[语音]"
     elif base_type in (42, 66):
         text = _format_card_message_text(text) or "[名片]"
     elif base_type == 48:
         text = _format_location_message_text(text) or "[位置]"
     elif base_type == 10000:
+        text = _format_system_message_text(text, names, display_name_fn)
+    elif base_type == 10002:
         text = _format_system_message_text(text, names, display_name_fn)
     elif base_type != 1:
         type_label = format_msg_type(local_type)
@@ -671,7 +708,7 @@ def _query_messages(conn, table_name, start_ts=None, end_ts=None, keyword='', li
                WCDB_CT_message_content
         FROM [{table_name}]
         {where_sql}
-        ORDER BY create_time DESC
+        ORDER BY create_time DESC, local_id DESC
     """
     if limit is None:
         return conn.execute(sql, params).fetchall()
@@ -759,9 +796,12 @@ def _candidate_page_size(limit, offset):
 
 
 def _page_ranked_entries(entries, limit, offset):
-    ordered = sorted(entries, key=lambda item: item[0], reverse=True)
+    # 排序键必须和 SQL 的 `ORDER BY create_time DESC, local_id DESC` 完全一致。
+    # 只在 Python 侧按时间排、SQL 侧却按 local_id 截断时，边界处的并列消息
+    # 会在两页里被切错（实测跨 4 个分片的群，翻页与整页结果对不上）。
+    ordered = sorted(entries, key=lambda item: (item[0], item[1]), reverse=True)
     paged = ordered[offset:offset + limit]
-    paged.sort(key=lambda item: item[0])
+    paged.sort(key=lambda item: (item[0], item[1]))
     return paged
 
 
@@ -781,8 +821,8 @@ def _build_history_line(row, ctx, names, id_to_username, display_name_fn, resolv
         real_sender_id, sender, ctx['is_group'], ctx['username'], ctx['display_name'], names, id_to_username, display_name_fn
     )
     if sender_label:
-        return create_time, f'[{time_str}] {sender_label}: {text}'
-    return create_time, f'[{time_str}] {text}'
+        return create_time, local_id, f'[{time_str}] {sender_label}: {text}'
+    return create_time, local_id, f'[{time_str}] {text}'
 
 
 def _build_search_entry(row, ctx, names, id_to_username, display_name_fn, resolve_media=False, db_dir=None):
@@ -804,7 +844,7 @@ def _build_search_entry(row, ctx, names, id_to_username, display_name_fn, resolv
     if sender_label:
         entry += f" {sender_label}:"
     entry += f" {text}"
-    return create_time, entry
+    return create_time, local_id, entry
 
 
 # ---- 聊天记录查询 ----
@@ -839,7 +879,7 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
             failures.append(f"{table_ctx['db_path']}: {e}")
 
     paged = _page_ranked_entries(collected, limit, offset)
-    return [line for _, line in paged], failures
+    return [entry[2] for entry in paged], failures
 
 
 # ---- 搜索查询 ----

@@ -80,12 +80,31 @@ class DBCache:
 
         tmp_path = self._cache_path(rel_key)
         enc_key = bytes.fromhex(key_info["enc_key"])
-        full_decrypt(db_path, tmp_path, enc_key)
-        if os.path.exists(wal_path):
-            decrypt_wal(wal_path, tmp_path, enc_key)
-        self._cache[rel_key] = (db_mtime, wal_mtime, tmp_path)
+        # 解密到本进程独有的临时文件，再原子替换。
+        # 直接写 tmp_path 时，另一个并发进程（例如定时任务里同时跑的两个采集脚本）
+        # 会读到写了一半的库，表现为「命令成功但 0 条消息」。
+        work_path = f"{tmp_path}.{os.getpid()}.tmp"
+        try:
+            full_decrypt(db_path, work_path, enc_key)
+            if os.path.exists(wal_path):
+                decrypt_wal(wal_path, work_path, enc_key)
+            try:
+                os.replace(work_path, tmp_path)
+                final_path = tmp_path
+            except OSError:
+                # Windows 上目标被占用时会替换失败，退回使用本进程私有副本
+                final_path = work_path
+        except Exception:
+            if os.path.exists(work_path):
+                try:
+                    os.remove(work_path)
+                except OSError:
+                    pass
+            raise
+
+        self._cache[rel_key] = (db_mtime, wal_mtime, final_path)
         self._save_persistent_cache()
-        return tmp_path
+        return final_path
 
     def cleanup(self):
         self._save_persistent_cache()

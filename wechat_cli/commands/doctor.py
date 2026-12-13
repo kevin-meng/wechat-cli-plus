@@ -12,7 +12,6 @@ import click
 
 from ..core.contacts import get_contact_names
 from ..core.messages import (
-    decompress_content,
     find_msg_db_keys,
     format_msg_type,
 )
@@ -93,8 +92,7 @@ def _sample_render_check(app, sample):
                 continue
         for row in msgs:
             local_id, local_type, create_time, real_sender_id, content, ct = row
-            raw = decompress_content(content, ct) or ""
-            sender, text = _build_history_line(
+            _, _, text = _build_history_line(
                 row, ctx, names, id_to_username, app.display_name_fn
             )
             checked += 1

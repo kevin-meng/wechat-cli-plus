@@ -25,6 +25,28 @@ def render(content, local_type, is_group=False, names=None):
     return sender, text
 
 
+class VoiceTest(unittest.TestCase):
+    def test_voicemsg_becomes_duration_and_size(self):
+        xml = (
+            '<msg><voicemsg endflag="1" voiceformat="4" voicelength="899" length="1259" '
+            'aeskey="deadbeef" voiceurl="305f0201" /></msg>'
+        )
+        _, text = render(xml, 34)
+        self.assertEqual(text, '[语音] 1s · 1.2KB')
+
+    def test_long_voice_uses_minutes(self):
+        xml = '<msg><voicemsg voicelength="125000" length="200000" aeskey="deadbeef" /></msg>'
+        _, text = render(xml, 34)
+        self.assertEqual(text, '[语音] 2:05 · 195KB')
+
+    def test_voice_never_leaks_aeskey(self):
+        xml = '<msg><voicemsg voicelength="3000" aeskey="deadbeef" voiceurl="abc" /></msg>'
+        _, text = render(xml, 34)
+        self.assertNotIn('aeskey', text)
+        self.assertNotIn('<?xml', text)
+        self.assertNotIn('<voicemsg', text)
+
+
 class VideoTest(unittest.TestCase):
     def test_videomsg_becomes_duration_and_size(self):
         xml = (
@@ -105,6 +127,19 @@ class QuoteTest(unittest.TestCase):
         )
         _, text = render(xml, 49)
         self.assertIn('原始一句话', text)
+
+    def test_quote_with_group_username_prefix(self):
+        # 群聊里被引用内容可能带 `username: ` 前缀，前缀后面才是 XML
+        xml = (
+            '<msg><appmsg><title>好细致！</title><type>57</type><refermsg>'
+            '<displayname>小王</displayname><type>3</type>'
+            '<content>igenfang: &lt;img aeskey="deadbeef" encryver="1" /&gt;</content>'
+            '</refermsg></appmsg></msg>'
+        )
+        _, text = render(xml, 49)
+        self.assertIn('[图片]', text)
+        self.assertNotIn('aeskey', text)
+        self.assertNotIn('igenfang:', text)
 
 
 class MiscTypeTest(unittest.TestCase):
