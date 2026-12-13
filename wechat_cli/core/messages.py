@@ -93,7 +93,7 @@ def format_msg_type(t):
     return {
         1: '文本', 3: '图片', 34: '语音', 42: '名片',
         43: '视频', 47: '表情', 48: '位置', 49: '链接/文件',
-        50: '通话', 10000: '系统', 10002: '撤回',
+        50: '通话', 66: '名片', 10000: '系统', 10002: '撤回',
     }.get(base_type, f'type={t}')
 
 
@@ -115,6 +115,14 @@ def decompress_content(content, ct):
 
 # ---- 内容解析 ----
 
+# 群消息里 system/app 消息的前缀形如 `56108690204@chatroom: <?xml ...>`（冒号后是空格），
+# 而普通文本用的是 `wxid_xxx:\n正文`。只在冒号后面紧跟 XML 时才剥前缀，
+# 避免把「张三: 你好」这类正常文本误当成发送者前缀。
+_GROUP_XML_PREFIX_RE = re.compile(r'^([^\s:]{2,80}):\s*(<\?xml|<msg|<sysmsg|<appmsg).*$', re.S)
+_HTML_TAG_RE = re.compile(r'<[^>]{0,300}>')
+_XML_ENTITY_MAP = {'&lt;': '<', '&gt;': '>', '&amp;': '&', '&quot;': '"', '&apos;': "'"}
+
+
 def _parse_message_content(content, local_type, is_group):
     if content is None:
         return '', ''
@@ -124,6 +132,10 @@ def _parse_message_content(content, local_type, is_group):
     text = content
     if is_group and ':\n' in content:
         sender, text = content.split(':\n', 1)
+    elif is_group:
+        m = _GROUP_XML_PREFIX_RE.match(content.lstrip())
+        if m and ('wxid_' in m.group(1) or '@' in m.group(1) or m.group(1).isdigit()):
+            sender, text = m.group(1), m.group(2)
     return sender, text
 
 
@@ -131,6 +143,60 @@ def _collapse_text(text):
     if not text:
         return ''
     return re.sub(r'\s+', ' ', text).strip()
+
+
+def _unescape(text):
+    if not text:
+        return ''
+    for entity, char in _XML_ENTITY_MAP.items():
+        text = text.replace(entity, char)
+    return text
+
+
+def _strip_tags(text):
+    """去掉 HTML/XML 标签，保留可读文字（用于系统消息、公众号改名等）。"""
+    if not text or '<' not in text:
+        return _collapse_text(text)
+    text = re.sub(r'<!\[CDATA\[(.*?)\]\]>', r'\1', text, flags=re.S)
+    text = _HTML_TAG_RE.sub(' ', text)
+    return _collapse_text(_unescape(text))
+
+
+def _xml_leaf_text(root, *paths):
+    """按顺序找第一个非空叶子文本。"""
+    for path in paths:
+        try:
+            el = root.find(path)
+        except (SyntaxError, KeyError):
+            continue
+        if el is None:
+            continue
+        value = _strip_tags(''.join(el.itertext()))
+        if value:
+            return value
+    return ''
+
+
+def _fmt_duration(seconds):
+    seconds = _parse_int(seconds, 0)
+    if seconds <= 0:
+        return ''
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f'{hours}:{minutes:02d}:{secs:02d}'
+    return f'{minutes}:{secs:02d}'
+
+
+def _fmt_size(num_bytes):
+    size = _parse_int(num_bytes, 0)
+    if size <= 0:
+        return ''
+    if size >= 1024 * 1024:
+        return f'{size / (1024 * 1024):.1f}MB'
+    if size >= 1024:
+        return f'{size / 1024:.0f}KB'
+    return f'{size}B'
 
 
 def _parse_xml_root(content):
@@ -162,13 +228,22 @@ def _format_app_message_text(content, local_type, is_group, chat_username, chat_
     title = _collapse_text(appmsg.findtext('title') or '')
     app_type = _parse_int((appmsg.findtext('type') or '').strip(), _parse_int(sub_type, 0))
 
+    # 微信客户端对不认识的消息类型会写入这条占位文案；直接标成"不支持"，
+    # 免得下游把它当成一条真链接收进收集箱。
+    if title.startswith('当前微信版本不支持展示该内容'):
+        return "[不支持的消息类型] 微信客户端未识别的消息（可能是新版微信新增类型）"
+
     if app_type == 57:
         ref = appmsg.find('.//refermsg')
         ref_content = ''
         ref_display_name = ''
+        ref_type = 0
         if ref is not None:
             ref_display_name = (ref.findtext('displayname') or '').strip()
-            ref_content = _collapse_text(ref.findtext('content') or '')
+            ref_type = _parse_int((ref.findtext('type') or '').strip(), 0)
+            ref_content = _summarize_quoted_content(
+                ref.findtext('content') or '', ref_type, names, _display_name_fn
+            )
         if len(ref_content) > 160:
             ref_content = ref_content[:160] + "..."
         quote_text = title or "[引用消息]"
@@ -220,6 +295,179 @@ def _format_voip_message_text(content):
         duration = raw_text.split(':', 1)[1].strip()
         return f"[通话] 通话时长 {duration}" if duration else "[通话]"
     return f"[通话] {status_map.get(raw_text, raw_text)}"
+
+
+def _format_video_message_text(content):
+    """视频消息（type 43）在 4.x 里是 `<videomsg .../>`，不能把 aeskey 直接吐给用户。"""
+    if not content or '<videomsg' not in content:
+        return None
+    root = _parse_xml_root(content)
+    if root is None:
+        return "[视频]"
+    node = root if root.tag == 'videomsg' else root.find('.//videomsg')
+    if node is None:
+        return "[视频]"
+    duration = _fmt_duration(node.get('playlength'))
+    size = _fmt_size(node.get('length'))
+    parts = [p for p in (duration, size) if p]
+    return f"[视频] {' · '.join(parts)}" if parts else "[视频]"
+
+
+def _format_card_message_text(content):
+    """名片 / 企业微信名片（type 42 / 66）。"""
+    if not content or '<msg' not in content:
+        return None
+    root = _parse_xml_root(content)
+    if root is None:
+        return "[名片]"
+    nickname = (root.get('nickname') or root.get('nick_name') or '').strip()
+    username = (root.get('username') or '').strip()
+    if nickname and username:
+        return f"[名片] {nickname} ({username})"
+    if nickname:
+        return f"[名片] {nickname}"
+    return f"[名片] {username}" if username else "[名片]"
+
+
+def _format_location_message_text(content):
+    """位置消息（type 48）。"""
+    if not content or '<location' not in content:
+        return None
+    root = _parse_xml_root(content)
+    if root is None:
+        return "[位置]"
+    node = root if root.tag == 'location' else root.find('.//location')
+    if node is None:
+        return "[位置]"
+    label = (node.get('label') or '').strip()
+    poi = (node.get('poiname') or '').strip()
+    title = label or poi
+    if label and poi and poi != label:
+        return f"[位置] {poi} · {label}"
+    return f"[位置] {title}" if title else "[位置]"
+
+
+_SYSMSG_PLACEHOLDER_RE = re.compile(r'\$[A-Za-z0-9_]{1,30}\$')
+
+
+def _format_sysmsg_template(block, names=None, display_name_fn=None):
+    """sysmsgtemplate：优先用 plain，否则用 template 并把 $username$ 换成昵称。"""
+    if block is None:
+        return ''
+    plain = _xml_leaf_text(block, './/plain')
+    if plain:
+        return plain
+
+    template_el = block.find('.//template')
+    template = _strip_tags(''.join(template_el.itertext())) if template_el is not None else ''
+    if not template:
+        return ''
+
+    # link_list 里 link@name 对应模板里的 $name$，memberlist 给出 username 列表
+    replacements = {}
+    for link in block.findall('.//link_list/link'):
+        key = (link.get('name') or '').strip()
+        if not key:
+            continue
+        display = ''
+        member = link.find('.//memberlist/member/username')
+        if member is not None and member.text:
+            raw = member.text.strip()
+            if display_name_fn and names is not None:
+                try:
+                    display = display_name_fn(raw, names)
+                except Exception:
+                    display = ''
+            display = display or raw
+        if display:
+            replacements[f'${key}$'] = display
+    for key, value in replacements.items():
+        template = template.replace(key, value)
+    return template
+
+
+def _format_system_message_text(content, names=None, display_name_fn=None):
+    """系统消息（type 10000）：XML 的 sysmsg 和人话文本都要能出可读结果。"""
+    if not content:
+        return "[系统]"
+    if '<sysmsg' not in content and '<msg' not in content:
+        text = _strip_tags(content)
+        return f"[系统] {text}" if text else "[系统]"
+
+    root = _parse_xml_root(content)
+    if root is None:
+        return "[系统]"
+
+    sysmsg_type = (root.get('type') or '').strip()
+    if not sysmsg_type:
+        inner = root.find('.//sysmsg')
+        if inner is not None:
+            sysmsg_type = (inner.get('type') or '').strip()
+
+    text = ''
+    if sysmsg_type == 'revokemsg':
+        text = _xml_leaf_text(root, './/revokemsg/content', './/replacemsg', './/content')
+    elif sysmsg_type == 'sysmsgtemplate':
+        text = _format_sysmsg_template(root.find('.//sysmsgtemplate'), names, display_name_fn)
+    elif sysmsg_type == 'mmchatroomtopmsg':
+        text = '群公告已更新'
+    elif sysmsg_type == 'delchatroommember':
+        text = _xml_leaf_text(root, './/delchatroommember/plain', './/plain')
+    elif sysmsg_type == 'paymsg':
+        text = _xml_leaf_text(root, './/content', './/plain')
+    else:
+        text = _xml_leaf_text(root, './/plain', './/content', './/text', './/replacemsg')
+
+    if not text:
+        text = _strip_tags(''.join(root.itertext()))
+    text = _SYSMSG_PLACEHOLDER_RE.sub('某人', text) if text else ''
+    return f"[系统] {text}" if text else "[系统]"
+
+
+def _summarize_quoted_content(ref_content, ref_type, names=None, display_name_fn=None):
+    """引用消息里被引用的原文：非文本类型要折叠成标签，不能整段 XML 贴进去。"""
+    ref_type = _parse_int(ref_type, 0)
+    raw = ref_content or ''
+    if not raw:
+        return ''
+    if ref_type == 1 or not raw.lstrip().startswith('<'):
+        return _collapse_text(raw)
+
+    if ref_type == 3:
+        return '[图片]'
+    if ref_type == 34:
+        return '[语音]'
+    if ref_type == 43:
+        return _format_video_message_text(raw) or '[视频]'
+    if ref_type == 47:
+        return '[表情]'
+    if ref_type == 48:
+        return _format_location_message_text(raw) or '[位置]'
+    if ref_type in (42, 66):
+        return _format_card_message_text(raw) or '[名片]'
+    if ref_type == 49:
+        appmsg_text = _format_app_message_text(
+            raw, 49, False, '', '', names or {}, display_name_fn or (lambda u, n: u)
+        )
+        if appmsg_text:
+            return appmsg_text
+    if ref_type == 50:
+        return _format_voip_message_text(raw) or '[通话]'
+    if ref_type == 10000:
+        return _format_system_message_text(raw, names, display_name_fn)
+    return '[非文本消息]'
+
+
+def _sanitize_text(text, names=None, display_name_fn=None):
+    """兜底：任何还剩 XML/HTML 的文本都折叠掉，绝不把 aeskey 之类泄给调用方。"""
+    if not text or '<' not in text:
+        return text
+    if '<sysmsg' in text:
+        return _format_system_message_text(text, names, display_name_fn)
+    stripped = _strip_tags(text)
+    if not stripped:
+        return '[非文本内容]'
+    return stripped
 
 
 def _resolve_media_path(db_dir, content, local_type, create_time_ts, chat_username=None):
@@ -342,9 +590,18 @@ def _format_message_text(local_id, local_type, content, is_group, chat_username,
             text, local_type, is_group, chat_username, chat_display_name, names, display_name_fn,
             resolve_media=resolve_media, db_dir=db_dir, create_time_ts=create_time_ts
         ) or "[链接/文件]"
+    elif base_type == 43:
+        text = _format_video_message_text(text) or "[视频]"
+    elif base_type in (42, 66):
+        text = _format_card_message_text(text) or "[名片]"
+    elif base_type == 48:
+        text = _format_location_message_text(text) or "[位置]"
+    elif base_type == 10000:
+        text = _format_system_message_text(text, names, display_name_fn)
     elif base_type != 1:
         type_label = format_msg_type(local_type)
         text = f"[{type_label}] {text}" if text else f"[{type_label}]"
+    text = _sanitize_text(text, names, display_name_fn)
     return sender, text
 
 

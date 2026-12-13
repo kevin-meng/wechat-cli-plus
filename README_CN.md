@@ -19,11 +19,12 @@
 ## ✨ 功能亮点
 
 - **🚀 开箱即用** — `npm install -g` 一键安装，无需 Python
-- **📦 11 个命令** — sessions、history、search、contacts、members、stats、export、favorites、unread、new-messages、init
+- **📦 12 个命令** — sessions、history、search、contacts、members、stats、export、favorites、unread、new-messages、doctor、init
 - **🤖 AI 优先** — 默认 JSON 输出，专为 LLM Agent 工具调用设计
 - **🔒 全程本地** — SQLCipher 即时解密，数据不出本机
 - **📊 丰富统计** — 发言排行、消息类型分布、24 小时活跃图
 - **📝 灵活导出** — Markdown 或纯文本，支持时间范围过滤
+- **🧩 干净渲染** — 视频/系统/引用/名片/位置全部转成短标签，不把 XML 和 aeskey 甩给下游
 
 ---
 
@@ -301,6 +302,18 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 
 状态保存在 `~/.wechat-cli/last_check.json`，删除此文件可重置。
 
+### `doctor` — 升级后自检（0.3.0 新增）
+
+```bash
+wechat-cli doctor                  # 完整自检（JSON）
+wechat-cli doctor --format text    # 人读版
+wechat-cli doctor --sample 0       # 只查密钥与解密，不抽样消息
+```
+
+依次检查：微信客户端版本、`db_storage` 目录结构、密钥数量、各 `message_N.db` 分片能否解密、`contact.db` / `session.db`、近 24h 是否还在写库，并抽样消息确认渲染结果里**没有残留 XML**。
+
+微信每次大版本升级后先跑这个，`summary: ok` 就说明这条流水线还能用；`fail` 会以退出码 1 返回，方便接进定时任务告警。
+
 ---
 
 ## 🔍 消息类型过滤
@@ -325,9 +338,9 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 ## 💻 系统要求
 
 - **macOS** ≥ 26.3.1
-- **微信 Mac 版** ≤ 4.1.8.100
+- **微信 Mac 版** 4.0.x / 4.1.x（实测 4.1.13 build 269631 通过，见下方兼容性记录）
 
-> macOS 老版本或更新的微信版本可能不兼容。
+> 微信升级后先跑 `wechat-cli doctor`，会直接告诉你密钥、分片、渲染哪一环断了。
 
 ---
 
@@ -378,3 +391,31 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 ## ⭐ Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=freestylefly/wechat-cli&type=Date)](https://star-history.com/#freestylefly/wechat-cli&Date)
+
+---
+
+## 📋 更新日志
+
+### 0.3.0 — 新版微信（4.1.13）渲染兼容
+
+微信 4.1.13 + 本工具 0.2.4 的实测结论：**读得到，但渲染脏**。密钥、8 个消息分片、两种压缩类型（`ct=0` / `ct=4` zstd）都没有变化，问题全部集中在「把数据库内容转成人话」这一层，下游（LLM 打标、日报）会拿到大量无意义 XML。
+
+| 修复 | 修复前 | 修复后 | 库内量级 |
+|---|---|---|---|
+| 视频消息（type 43） | `[视频] <?xml ... aeskey="..." ...>` | `[视频] 1:34 · 3.3MB` | 1,794 条 |
+| 系统消息（type 10000） | `[系统] <?xml ...<revokemsg>...>` | `[系统] 你撤回了一条消息` | 24,039 条 |
+| 群入群/退群模板 | `[系统] 「$username$」邀请「$names$」...` | `[系统] 「张三」邀请「李四」加入了群聊` | 10,315 条 |
+| 引用消息引用了图片/链接 | 被引用原文整段 XML（含 aeskey） | `↳ 回复 小王: [图片]` | 42,058 条引用中的非文本部分 |
+| 名片 / 位置（type 42 / 48 / 66） | 原始 XML | `[名片] 老王 (wxid_x)`、`[位置] 陆家嘴·商城路365号` | 526 条 |
+| 公众号改名等 HTML 系统文本 | `<a href="...">查看详情</a>` | `查看详情` | — |
+| 新版未识别类型 | 被当成普通链接（`[链接/文件] 当前微信版本不支持展示该内容`） | `[不支持的消息类型]` | — |
+| 同名联系人 | 27 个「Alex」里可能解析到没消息的那个，`history "Alex"` 报「找不到记录」 | 按最近会话时间消歧 | — |
+
+另外：
+
+- 新增 `doctor` 命令（见上文），把「微信升级后还能不能用」变成一条可判定、可告警的检查。
+- 新增 `tests/test_render.py`（13 个用例，离线可跑），覆盖上述全部类型；以后再升级先跑它。
+- 渲染时统一兜底：任何残留的 `<?xml` / `aeskey` / `<![CDATA[` 都会被折叠成标签，不会再泄漏出去。
+
+**验证方式**：同一批 150 条真实消息，新旧版本逐条 diff，消息条数一致、仅 11 行从 XML 变成短标签，无回归；`doctor` 输出 `summary: ok`。
+

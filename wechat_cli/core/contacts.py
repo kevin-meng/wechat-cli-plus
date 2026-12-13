@@ -8,6 +8,7 @@ import sqlite3
 _contact_names = None  # {username: display_name}
 _contact_full = None   # [{username, nick_name, remark}]
 _self_username = None
+_session_recency_cache = None  # {username: last_timestamp}
 
 
 def _load_contacts_from(db_path):
@@ -56,14 +57,50 @@ def get_contact_full(cache, decrypted_dir):
     return _contact_full or []
 
 
+def _session_recency(cache, decrypted_dir):
+    """{username: last_timestamp}，用于同名联系人消歧（比如 27 个「Alex」）。"""
+    global _session_recency_cache
+    if _session_recency_cache is not None:
+        return _session_recency_cache
+
+    data = {}
+    pre_decrypted = os.path.join(decrypted_dir, "session", "session.db")
+    path = pre_decrypted if os.path.exists(pre_decrypted) else cache.get(os.path.join("session", "session.db"))
+    if path:
+        try:
+            conn = sqlite3.connect(path)
+            try:
+                for username, ts in conn.execute(
+                    "SELECT username, last_timestamp FROM SessionTable WHERE last_timestamp > 0"
+                ).fetchall():
+                    if username:
+                        data[username] = ts
+            finally:
+                conn.close()
+        except Exception:
+            data = {}
+    _session_recency_cache = data
+    return data
+
+
 def resolve_username(chat_name, cache, decrypted_dir):
     names = get_contact_names(cache, decrypted_dir)
     if chat_name in names or chat_name.startswith('wxid_') or '@chatroom' in chat_name:
         return chat_name
     chat_lower = chat_name.lower()
-    for uname, display in names.items():
-        if chat_lower == display.lower():
-            return uname
+
+    exact = [uname for uname, display in names.items() if chat_lower == display.lower()]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        # 重名很常见（实测 27 个联系人叫「Alex」）。按最近会话时间挑最近聊过的那个，
+        # 否则会解析到没有消息的陌生人身上、history 直接报「找不到记录」。
+        recency = _session_recency(cache, decrypted_dir)
+        with_session = [u for u in exact if u in recency]
+        if with_session:
+            return max(with_session, key=lambda u: recency[u])
+        return exact[0]
+
     for uname, display in names.items():
         if chat_lower in display.lower():
             return uname

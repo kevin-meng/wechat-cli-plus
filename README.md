@@ -26,6 +26,7 @@
 - ⚡ **提取速度更快** - 8-10 秒完成所有密钥提取（原版需数分钟）
 - 🎯 **准确率更高** - 基于 [wcdb-key-tool](https://github.com/ppwwyyxx/wechat-dump) 的成熟实现
 - 🔒 **保持兼容** - 同时支持新旧版本微信
+- 🧩 **渲染层修复（0.3.0）** - 视频/系统/引用/名片/位置消息不再输出原始 XML 与 aeskey；新增 `doctor` 自检命令
 
 ### 📦 版本支持
 
@@ -157,6 +158,9 @@ WeChat CLI Plus 是为 AI agent 工具调用设计的，所有命令默认输出
 - `favorites` — 微信收藏
 - `unread` — 未读会话
 - `new-messages` — 增量新消息
+- `doctor` — 升级后自检：微信版本 / 密钥 / 分片解密 / 渲染兼容性（详见 [README_CN.md](README_CN.md)）
+
+> 微信升级后先跑 `wechat-cli doctor`，`summary: ok` 表示流水线仍可用；`fail` 时退出码为 1，可直接接告警。
 
 ---
 
